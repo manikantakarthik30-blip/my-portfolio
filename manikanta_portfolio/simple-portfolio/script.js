@@ -307,17 +307,19 @@ if (finePointer && !reduce) {
   size(); frame();
 })();
 
-/* 7. opening introduction: photo + captions + voice (or your own video) */
+/* 7. opening introduction: photo + captions + one fixed audio recording */
 (function intro() {
   const I = data.intro;
   if (!I || !has(I.lines)) return;
   const photo = I.photo && /^media\/[\w.\-]+$/.test(I.photo) ? I.photo : "";
   const video = I.video && /^media\/[\w.\-]+$/.test(I.video) ? I.video : "";
+  const audioPath = I.audio && /^media\/[\w.\-]+$/.test(I.audio) ? I.audio : "media/intro.mp3";
   const cap = h("div", { class: "cap", "aria-live": "polite" });
   const bar = h("i");
   const media = video
     ? h("video", { src: video, poster: photo || null, playsinline: true, preload: "auto" })
     : h("img", { src: photo, alt: "Photo of " + P.name });
+  const audio = !video ? h("audio", { src: audioPath, preload: "auto" }) : null;
   const play = h("button", { class: "btn primary", type: "button" }, "\u25B6  Play intro");
   const skip = h("button", { class: "btn", type: "button" }, "Skip to portfolio");
   const box = h("div", { class: "intro", role: "dialog", "aria-modal": "true", "aria-label": "Introduction" },
@@ -327,16 +329,18 @@ if (finePointer && !reduce) {
       h("p", { class: "intro-role" }, P.headline),
       cap, h("div", { class: "intro-bar", "aria-hidden": "true" }, bar),
       h("div", { class: "intro-btns" }, play, skip)));
+  if (audio) audio.hidden = true;
   document.body.append(box);
+  if (audio) box.append(audio);
   document.body.style.overflow = "hidden";
   cap.append(h("span", {}, "Press play to hear my introduction."));
   play.focus();
 
-  let stopped = false, timer = null;
+  let stopped = false, timer = null, activeLine = -1;
   function close() {
     stopped = true; clearTimeout(timer);
-    try { speechSynthesis.cancel(); } catch (e) {}
-    if (video) media.pause();
+    if (audio) { audio.pause(); audio.currentTime = 0; }
+    if (video) video.pause();
     box.classList.remove("talking"); box.classList.add("out");
     document.body.style.overflow = "";
     setTimeout(() => box.remove(), 800);
@@ -345,37 +349,70 @@ if (finePointer && !reduce) {
   skip.addEventListener("click", close);
   addEventListener("keydown", e => { if (e.key === "Escape" && document.body.contains(box)) close(); });
 
-  function show(i) { cap.replaceChildren(h("span", {}, I.lines[i])); bar.style.width = Math.round(((i + 1) / I.lines.length) * 100) + "%"; }
-  const hasVoice = "speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
-  function pickVoice() {
-    const v = speechSynthesis.getVoices();
-    return v.find(x => /en-IN/i.test(x.lang)) || v.find(x => /^en/i.test(x.lang)) || null;
+  function show(i) {
+    if (i < 0 || i >= I.lines.length || i === activeLine) return;
+    activeLine = i;
+    cap.replaceChildren(h("span", {}, I.lines[i]));
+    bar.style.width = Math.round(((i + 1) / I.lines.length) * 100) + "%";
   }
-  function say(i) {
-    if (stopped) return;
-    if (i >= I.lines.length) { box.classList.remove("talking"); timer = setTimeout(close, 1200); return; }
-    show(i);
-    const next = () => { if (!stopped) timer = setTimeout(() => say(i + 1), 450); };
-    if (!hasVoice) { timer = setTimeout(() => say(i + 1), 1800 + I.lines[i].length * 55); return; }
-    const u = new SpeechSynthesisUtterance(I.lines[i]);
-    const v = pickVoice(); if (v) { u.voice = v; u.lang = v.lang; } else u.lang = "en-IN";
-    u.rate = 0.97; u.onend = next; u.onerror = next;
-    /* safety: if the voice never reports back, move on anyway */
-    timer = setTimeout(next, 4000 + I.lines[i].length * 90);
-    u.onstart = () => { clearTimeout(timer); timer = setTimeout(next, 4000 + I.lines[i].length * 90); };
-    speechSynthesis.speak(u);
-  }
-  play.addEventListener("click", () => {
-    play.hidden = true; box.classList.add("talking");
-    if (video) {
-      let i = 0; show(0);
-      media.addEventListener("ended", close);
-      media.play().catch(() => say(0));
-      return;
+  function captionIndex(currentTime, duration) {
+    if (!Number.isFinite(duration) || duration <= 0) return 0;
+    const weights = I.lines.map(line => Math.max(1, line.trim().length));
+    const total = weights.reduce((sum, n) => sum + n, 0);
+    const elapsedWeight = (currentTime / duration) * total;
+    let sum = 0;
+    for (let i = 0; i < weights.length; i++) {
+      sum += weights[i];
+      if (elapsedWeight < sum) return i;
     }
-    say(0);
-  });
-  /* replay button in the top section */
+    return I.lines.length - 1;
+  }
+
+  if (video) {
+    play.addEventListener("click", () => {
+      play.hidden = true; box.classList.add("talking"); show(0);
+      media.addEventListener("timeupdate", () => {
+        if (Number.isFinite(media.duration) && media.duration > 0)
+          show(captionIndex(media.currentTime, media.duration));
+      });
+      media.addEventListener("ended", close, { once: true });
+      media.play().catch(() => {
+        play.hidden = false; box.classList.remove("talking");
+        cap.replaceChildren(h("span", {}, "The introduction video could not be played. Please try again."));
+      });
+    });
+  } else {
+    audio.addEventListener("timeupdate", () => {
+      if (!stopped && Number.isFinite(audio.duration) && audio.duration > 0) {
+        show(captionIndex(audio.currentTime, audio.duration));
+        bar.style.width = Math.round((audio.currentTime / audio.duration) * 100) + "%";
+      }
+    });
+    audio.addEventListener("ended", close, { once: true });
+    audio.addEventListener("error", () => {
+      if (stopped) return;
+      play.hidden = false;
+      box.classList.remove("talking");
+      cap.replaceChildren(h("span", {}, "The introduction audio is not available yet. Please try again later."));
+    });
+    play.addEventListener("click", () => {
+      if (stopped) return;
+      audio.currentTime = 0;
+      activeLine = -1; show(0);
+      audio.play().then(() => {
+        play.hidden = true; box.classList.add("talking");
+      }).catch(() => {
+        play.hidden = false; box.classList.remove("talking");
+        cap.replaceChildren(h("span", {}, "The introduction audio could not be played. Please try again."));
+      });
+    });
+  }
+
+  /* Replay the same fixed recording from the beginning. */
   const btns = $("#home .btns");
-  if (btns) { const r = h("button", { class: "btn mag", type: "button" }, "Replay intro"); r.addEventListener("click", () => location.reload()); btns.append(r); }
+  if (btns) {
+    const r = h("button", { class: "btn mag", type: "button" }, "Replay intro");
+    r.addEventListener("click", () => location.reload());
+    btns.append(r);
+  }
 })();
